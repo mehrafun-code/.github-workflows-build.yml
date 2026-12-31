@@ -1,0 +1,45 @@
+name: Build Windows EXE
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install packages
+        run: pip install -r requirements.txt
+
+      - name: Download speech model (bundled inside the app)
+        run: python -c "from faster_whisper.utils import download_model; download_model('base', output_dir='model')"
+
+      - name: Build EXE
+        shell: pwsh
+        run: |
+          $extra = @()
+          if (Test-Path logo.png) {
+            python -c "from PIL import Image; Image.open('logo.png').convert('RGBA').save('logo.ico', sizes=[(16,16),(32,32),(48,48),(64,64),(256,256)])"
+            $extra = @('--icon=logo.ico', '--add-data', 'logo.png;.')
+          }
+          pyinstaller --noconsole --onedir --name DarkTranslator --collect-all faster_whisper --collect-all ctranslate2 --add-data "model;model" --hidden-import winaudio @extra dark_translator.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Test that the EXE starts
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\DarkTranslator\DarkTranslator.exe -ArgumentList '--selftest' -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); Write-Error 'EXE test timed out'; exit 1 }
+          if ($p.ExitCode -ne 0) { Get-Content selftest_error.txt -ErrorAction SilentlyContinue; exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DarkTranslator-Windows
+          path: dist/DarkTranslator
+          retention-days: 14
