@@ -1,8 +1,12 @@
 """Audio -> dialogue ke tukde -> text (Whisper) -> Hindi/Punjabi."""
+import json
 import os
 import queue
 import sys
 import threading
+import time
+import urllib.parse
+import urllib.request
 
 import numpy as np
 
@@ -46,10 +50,66 @@ def load_model():
     return WhisperModel(model_path(), device="cpu", compute_type="int8", cpu_threads=threads)
 
 
+def _get_json(url, params):
+    req = urllib.request.Request(url + "?" + urllib.parse.urlencode(params),
+                                 headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=6) as r:
+        return json.load(r)
+
+
+def google_direct(text, source, target):
+    data = _get_json("https://translate.googleapis.com/translate_a/single",
+                     {"client": "gtx", "sl": "auto", "tl": target, "dt": "t", "q": text})
+    return "".join(part[0] for part in data[0] if part[0])
+
+
+def google_web(text, source, target):
+    from deep_translator import GoogleTranslator
+    return GoogleTranslator(source="auto", target=target).translate(text)
+
+
+def mymemory(text, source, target):
+    data = _get_json("https://api.mymemory.translated.net/get",
+                     {"q": text[:500], "langpair": f"{source or 'en'}|{target}"})
+    if str(data.get("responseStatus")) != "200":
+        raise OSError(data.get("responseDetails") or "MyMemory fail")
+    return data["responseData"]["translatedText"]
+
+
+class Translator:
+    """Ek service roke to agli try karta hai; roki hui ko 60s aaraam deta hai."""
+
+    def __init__(self, target, providers=None):
+        self.target = target
+        self.providers = providers or [google_direct, google_web, mymemory]
+        self.blocked, self.cache = {}, {}
+
+    def translate(self, text, source=None):
+        if source == self.target:  # pehle se usi bhasha mein hai
+            return text
+        if text in self.cache:
+            return self.cache[text]
+        error = "sab translation services abhi band hain, 1 minute rukein"
+        for provider in self.providers:
+            if self.blocked.get(provider, 0) > time.monotonic():
+                continue
+            try:
+                result = provider(text, source, self.target)
+                if result:
+                    if len(self.cache) > 500:
+                        self.cache.clear()
+                    self.cache[text] = result
+                    return result
+            except Exception as e:
+                error = str(e)[:120]
+                self.blocked[provider] = time.monotonic() + 60
+        raise OSError(error)
+
+
 def transcribe(model, audio, language=None):
-    segments, _ = model.transcribe(audio, language=language, vad_filter=True,
+    segments, info = model.transcribe(audio, language=language, vad_filter=True,
                                    beam_size=1, condition_on_previous_text=False)
-    return " ".join(s.text.strip() for s in segments).strip()
+    return " ".join(s.text.strip() for s in segments).strip(), info.language
 
 
 class Session:
@@ -84,8 +144,7 @@ class Session:
             self.events.put(("status", "Model load ho raha hai..."))
             if Session._model is None:
                 Session._model = load_model()
-            from deep_translator import GoogleTranslator
-            translator = GoogleTranslator(source="auto", target=self.target)
+            translator = Translator(self.target)
         except Exception as e:
             self.events.put(("error", f"Start nahi hua: {e}"))
             return
@@ -99,8 +158,16 @@ class Session:
             except queue.Empty:
                 continue
             try:
-                text = transcribe(Session._model, audio, self.source)
-                if text and not self.stop.is_set():
-                    self.events.put(("subtitle", (translator.translate(text) or text, text)))
-            except Exception as e:
-                self.events.put(("status", f"Translate error: {e}"))
+                text, language = transcribe(Session._model, audio, self.source)
+            except Exception as ex:
+                self.events.put(("status", f"Sunne mein error: {ex}"))
+                continue
+            if not text or self.stop.is_set():
+                continue
+            try:
+                result = translator.translate(text, language)
+                self.events.put(("status", "Sun raha hoon..."))
+            except OSError as ex:
+                result = text  # translation na ho to original dialogue dikhao
+                self.events.put(("status", f"Translation abhi nahi hua: {ex}"))
+            self.events.put(("subtitle", (result, text)))
